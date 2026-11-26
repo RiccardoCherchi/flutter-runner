@@ -93,6 +93,8 @@ find_slot() {
   code=2 die "several instances running; pass the number from fr status"
 }
 
+label() { echo "fr.$1"; }
+
 booted_simulator() {
   xcrun simctl list devices booted 2>/dev/null | grep -oE '[0-9A-F-]{36}' | head -1
 }
@@ -131,14 +133,37 @@ cmd_start() {
   done
   while [[ "$used" == *" $id "* ]]; do id=$((id + 1)); done
   echo "$id" >"$slot/id"
+  # Keep the previous run's log: it says why that run died.
+  [[ -s "$slot/log" ]] && mv "$slot/log" "$slot/log.prev"
   : >"$slot/log"
   # Stable per-checkout path for tools that read the URI; dangles once the run dies.
   mkdir -p "$root/.dart_tool" && ln -sfn "$slot/uri" "$root/.dart_tool/fr.uri"
-  # New session (setsid) so the run survives the shell or agent that started it.
-  (cd "$root" && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \
-    flutter run -d "$dev" --pid-file="$slot/pid" --vmservice-out-file="$slot/uri" "$@" \
-    </dev/null >>"$slot/log" 2>&1) &
-  echo $! >"$slot/starting"
+  # launchd starts the run, so it is never a descendant of the shell or agent
+  # that called fr: agent hosts that kill their whole process tree (setsid
+  # included) cannot reach it. The job gets this shell's environment, as before.
+  # The wrapper writes its pid to starting, and the exit status lands in the
+  # log: 143 is SIGTERM, 137 SIGKILL. No line at all means the job was killed.
+  rm -f "$slot/starting"
+  launchctl bootout "gui/$UID/$(label "$dev")" 2>/dev/null || true
+  perl -e '
+    sub x { my $s = shift; $s =~ s/&/&amp;/g; $s =~ s/</&lt;/g; $s =~ s/>/&gt;/g; $s }
+    sub kv { "<key>$_[0]</key><$_[1]>" . x($_[2]) . "</$_[1]>\n" }
+    my ($label, $cwd, $log, @args) = @ARGV;
+    # XML 1.0 cannot carry most control characters: skip variables holding them.
+    my @env = map { "$_=$ENV{$_}" } grep { $ENV{$_} !~ /[\x00-\x08\x0b\x0c\x0e-\x1f]/ } sort keys %ENV;
+    print qq(<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n),
+      kv("Label", "string", $label), kv("WorkingDirectory", "string", $cwd),
+      kv("StandardOutPath", "string", $log), kv("StandardErrorPath", "string", $log),
+      "<key>RunAtLoad</key><true/>\n", kv("ProcessType", "string", "Interactive"),
+      "<key>ProgramArguments</key><array>\n",
+      (map { "<string>" . x($_) . "</string>\n" } "/usr/bin/env", @env, @args),
+      "</array>\n</dict></plist>\n";
+  ' "$(label "$dev")" "$root" "$slot/log" \
+    /bin/sh -c 'echo $$ >"$0/starting"; flutter run "$@"; echo "fr: flutter run exited with status $? at $(date "+%F %T")"' \
+    "$slot" -d "$dev" --pid-file="$slot/pid" --vmservice-out-file="$slot/uri" "$@" >"$slot/launchd.plist"
+  launchctl bootstrap "gui/$UID" "$slot/launchd.plist" || die "launchd refused to start flutter run"
+  for _ in $(seq 50); do [[ -s "$slot/starting" ]] && break; sleep 0.2; done
+  [[ -s "$slot/starting" ]] || die "flutter run did not start; see fr logs"
   # The first build takes minutes: stream its output (to stderr, so stdout stays
   # the one result line) until the VM Service is up or flutter run exits.
   tail -n +1 -f "$slot/log" >&2 &
@@ -229,6 +254,7 @@ case "$cmd" in
       for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
       kill -9 "$pid" 2>/dev/null || true
     fi
+    launchctl bootout "gui/$UID/$(label "$(basename "$slot")")" 2>/dev/null || true
     rm -f "$slot/pid" "$slot/uri" "$slot/starting"
     echo "stopped $(basename "$slot")"
     ;;
